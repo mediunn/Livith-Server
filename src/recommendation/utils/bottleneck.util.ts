@@ -1,3 +1,11 @@
+/**
+ * 재시도 대기 시간에 섞는 랜덤 방식
+ * - none : delay = base * 2^attempt (고정)
+ * - full : delay = random(0, base * 2^attempt)  ← AWS 권장 기본값
+ * - equal: delay = base * 2^attempt / 2 + random(0, base * 2^attempt / 2) (최소 대기 보장)
+ */
+export type JitterStrategy = 'none' | 'full' | 'equal';
+
 export interface BottleneckOptions {
   /** 최대 동시 실행 수(Token Bucket)*/
   maxConcurrent: number;
@@ -7,6 +15,8 @@ export interface BottleneckOptions {
   maxRetries: number;
   /** 재시도 기본 대기 ms(지수 백오프: delay * 2^attempt) */
   retryDelay: number;
+  /** 재시도 대기 시간 jitter 방식 (기본값: 'full') */
+  jitter?: JitterStrategy;
   /** 재시도 가능한 에러인지 판단. 미제공 시 모든 에러 재시도 */
   isRetryable?: (err: unknown) => boolean;
   /** 재시도 직전 호출되는 콜백 (관측용) */
@@ -21,7 +31,7 @@ interface QueueItem {
 
 /**
  * Bottlenect: Token Bucket(동시 실행 제한) + Leaky Bucket(요청 간격 제한)
- * + Selective Retry(지수 백오프)
+ * + Selective Retry(지수 백오프 + Jitter)
  */
 export class Bottleneck {
   private readonly queue: QueueItem[] = [];
@@ -82,10 +92,27 @@ export class Bottleneck {
         ? this.options.isRetryable(err)
         : true;
       if (!retryable || attempt >= this.options.maxRetries) throw err;
-      const delay = this.options.retryDelay * Math.pow(2, attempt);
+      const delay = this.computeDelay(attempt);
       this.options.onRetry?.(attempt);
       await new Promise((r) => setTimeout(r, delay));
       return this.runWithRetry(fn, attempt + 1);
+    }
+  }
+
+  /**
+   * 지수 백오프 + Jitter
+   * 실패한 요청들이 같은 시각에 재시도해 상대 서버를 다시 몰아치는 것(Thundering Herd)을 막는다.
+   */
+  private computeDelay(attempt: number): number {
+    const base = this.options.retryDelay * Math.pow(2, attempt);
+    switch (this.options.jitter ?? 'full') {
+      case 'none':
+        return base;
+      case 'equal':
+        return base / 2 + Math.random() * (base / 2);
+      case 'full':
+      default:
+        return Math.random() * base;
     }
   }
 

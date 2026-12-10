@@ -116,7 +116,7 @@ describe('Bottleneck', () => {
       expect(fn).toHaveBeenCalledTimes(2);
     });
 
-    it('지수 백오프: retryDelay * 2^attempt 간격으로 재시도', async () => {
+    it('지수 백오프(jitter: none): retryDelay * 2^attempt 간격으로 재시도', async () => {
       const delays: number[] = [];
       let lastTime = Date.now();
 
@@ -131,6 +131,7 @@ describe('Bottleneck', () => {
         minTime: 0,
         maxRetries: 2,
         retryDelay: 100,
+        jitter: 'none',
       });
 
       const assertion = bottleneck.schedule(fn).catch(() => {});
@@ -140,6 +141,50 @@ describe('Bottleneck', () => {
       // 1차 재시도: 100ms, 2차 재시도: 200ms
       expect(delays[1]).toBeGreaterThanOrEqual(100);
       expect(delays[2]).toBeGreaterThanOrEqual(200);
+    });
+    function recordRetryDelays(jitter: 'full' | 'equal') {
+      const delays: number[] = [];
+      let lastTime = Date.now();
+      const fn = jest.fn().mockImplementation(() => {
+        delays.push(Date.now() - lastTime);
+        lastTime = Date.now();
+        return Promise.reject(new Error('fail'));
+      });
+      const bottleneck = new Bottleneck({
+        maxConcurrent: 1,
+        minTime: 0,
+        maxRetries: 2,
+        retryDelay: 100,
+        jitter,
+      });
+      const done = bottleneck.schedule(fn).catch(() => {});
+      return { delays, done };
+    }
+
+    it('jitter: full(기본값)이면 0 ~ retryDelay * 2^attempt 사이 랜덤 대기', async () => {
+      jest.spyOn(Math, 'random').mockReturnValue(0.5);
+
+      const { delays, done } = recordRetryDelays('full');
+      await jest.runAllTimersAsync();
+      await done;
+
+      // random=0.5 → 1차: 100*0.5=50ms, 2차: 200*0.5=100ms
+      expect(delays[1]).toBe(50);
+      expect(delays[2]).toBe(100);
+      jest.restoreAllMocks();
+    });
+
+    it('jitter: equal이면 최소 절반은 대기를 보장', async () => {
+      jest.spyOn(Math, 'random').mockReturnValue(0);
+
+      const { delays, done } = recordRetryDelays('equal');
+      await jest.runAllTimersAsync();
+      await done;
+
+      // random=0 → 1차: 100/2=50ms, 2차: 200/2=100ms
+      expect(delays[1]).toBe(50);
+      expect(delays[2]).toBe(100);
+      jest.restoreAllMocks();
     });
 
     it('isRetryable: false인 에러는 maxRetries 무시하고 즉시 reject', async () => {
