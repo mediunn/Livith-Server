@@ -23,6 +23,10 @@ async function bootstrap() {
 
   // Winston을 NestJS 기본 로거로 교체
   app.useLogger(app.get(WINSTON_MODULE_NEST_PROVIDER));
+
+  // SIGTERM(systemd restart) 수신 시 onModuleDestroy 등 종료 훅을 실행해 진행 중 작업을 정리
+  app.enableShutdownHooks();
+
   app.useGlobalPipes(
     new ValidationPipe({
       whitelist: true,
@@ -96,7 +100,16 @@ async function bootstrap() {
     credentials: true, // 자격 정보 허용
   });
 
-  await app.listen(process.env.PORT || 4000);
+  const server = await app.listen(process.env.PORT || 4000);
+
+  // 앞단 프록시(ALB/nginx)의 idle 타임아웃보다 길게 유지해야 '닫힌 연결 재사용'으로 인한 502가 안 생김
+  // (Node 기본값 5초 < ALB 기본값 60초)
+  const keepAliveTimeoutMs = Number(
+    process.env.HTTP_KEEP_ALIVE_TIMEOUT_MS ?? 65_000,
+  );
+  server.keepAliveTimeout = keepAliveTimeoutMs;
+  // headersTimeout은 keepAliveTimeout보다 커야 함 (Node 권장)
+  server.headersTimeout = keepAliveTimeoutMs + 1_000;
 
   //직접 호출
   // const openApiService = app.get(OpenApiService);

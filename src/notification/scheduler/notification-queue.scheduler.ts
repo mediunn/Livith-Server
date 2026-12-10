@@ -1,4 +1,4 @@
-import { Injectable, Logger } from '@nestjs/common';
+import { Injectable, Logger, OnModuleDestroy } from '@nestjs/common';
 import { PrismaService } from 'prisma/prisma.service';
 import { NotificationService } from '../service/notification.service';
 import { Cron } from '@nestjs/schedule';
@@ -8,9 +8,10 @@ import {
 } from '../constants/notification.constants';
 import { SchedulerMetricsService } from '../../metrics/scheduler-metrics.service';
 import { InstrumentJob } from '../../metrics/instrument-job.decorator';
+import { waitForIdle } from '../../common/utils/graceful-drain.util';
 
 @Injectable()
-export class NotificationQueueScheduler {
+export class NotificationQueueScheduler implements OnModuleDestroy {
   private readonly logger = new Logger(NotificationQueueScheduler.name);
 
   // 24h 이상 미처리된 큐 행은 발송하지 않고 폐기(스케줄러 장기 중단 시 적체 폭발 방지)
@@ -18,6 +19,12 @@ export class NotificationQueueScheduler {
 
   // 이전 틱 미완료 시 동시 실행 방지(같은 배치 중복 처리 차단)
   private isRunning = false;
+
+  // 종료 신호 수신 후 새 틱/다음 행 처리를 막기 위한 플래그
+  private shuttingDown = false;
+
+  // 종료 시 진행 중 배치를 기다리는 최대 시간 (systemd TimeoutStopSec 기본 90초보다 짧게)
+  private static readonly SHUTDOWN_WAIT_MS = 30_000;
 
   constructor(
     private readonly prisma: PrismaService,
@@ -28,6 +35,7 @@ export class NotificationQueueScheduler {
   @InstrumentJob('notification_queue_processor')
   @Cron('*/1 * * * *', { timeZone: 'Asia/Seoul' })
   async processQueue(): Promise<number> {
+    if (this.shuttingDown) return 0;
     if (this.isRunning) {
       this.logger.warn('NotificationQueue: 이전 실행 진행 중 → 이번 틱 skip');
       return 0;
@@ -52,6 +60,9 @@ export class NotificationQueueScheduler {
       let discarded = 0;
 
       for (const row of rows) {
+        // 종료 중이면 남은 행은 processed=false로 두고 다음 기동 때 처리
+        if (this.shuttingDown) break;
+
         // 오래된 백로그는 발송 없이 폐기
         if (row.createdAt && new Date(row.createdAt) < staleBefore) {
           await this.markProcessed(row.id);
@@ -79,6 +90,18 @@ export class NotificationQueueScheduler {
       return rows.length;
     } finally {
       this.isRunning = false;
+    }
+  }
+
+  async onModuleDestroy(): Promise<void> {
+    this.shuttingDown = true;
+    const idle = await waitForIdle(() => this.isRunning, {
+      timeoutMs: NotificationQueueScheduler.SHUTDOWN_WAIT_MS,
+    });
+    if (!idle) {
+      this.logger.warn(
+        'NotificationQueue: 종료 대기 시간 초과, 진행 중 배치를 남기고 종료',
+      );
     }
   }
 

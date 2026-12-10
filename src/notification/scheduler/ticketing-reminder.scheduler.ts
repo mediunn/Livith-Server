@@ -1,4 +1,4 @@
-import { Injectable, Logger } from '@nestjs/common';
+import { Injectable, Logger, OnModuleDestroy } from '@nestjs/common';
 import { PrismaService } from 'prisma/prisma.service';
 import { NotificationService } from '../service/notification.service';
 import { Cron } from '@nestjs/schedule';
@@ -12,14 +12,21 @@ import {
 import { SchedulerMetricsService } from '../../metrics/scheduler-metrics.service';
 import { InstrumentJob } from '../../metrics/instrument-job.decorator';
 import { NotificationDispatchService } from '../service/notification-dispatch.service';
+import { waitForIdle } from '../../common/utils/graceful-drain.util';
 
 @Injectable()
-export class TicketingReminderScheduler {
+export class TicketingReminderScheduler implements OnModuleDestroy {
   private readonly logger = new Logger(TicketingReminderScheduler.name);
 
   private running1d = false;
   private running30min = false;
   private runningOpen = false;
+
+  // 종료 신호 수신 후 새 틱/새 claim을 막기 위한 플래그
+  private shuttingDown = false;
+
+  // 종료 시 진행 중 발송을 기다리는 최대 시간 (systemd TimeoutStopSec 기본 90초보다 짧게)
+  private static readonly SHUTDOWN_WAIT_MS = 30_000;
 
   constructor(
     private readonly prisma: PrismaService,
@@ -35,7 +42,7 @@ export class TicketingReminderScheduler {
   @InstrumentJob('ticketing_reminder_1d')
   @Cron('0 10 * * *', { timeZone: 'Asia/Seoul' })
   async oneDayBeforeNotification(): Promise<number> {
-    if (this.running1d) return 0;
+    if (this.shuttingDown || this.running1d) return 0;
     this.running1d = true;
     try {
       const [pre, general, additional] = await Promise.all([
@@ -65,7 +72,7 @@ export class TicketingReminderScheduler {
   @InstrumentJob('ticketing_reminder_30min')
   @Cron('* * * * *', { timeZone: 'Asia/Seoul' })
   async thirtyMinBeforeNotifications(): Promise<number> {
-    if (this.running30min) return 0;
+    if (this.shuttingDown || this.running30min) return 0;
     this.running30min = true;
     try {
       const [pre, general, additional] = await Promise.all([
@@ -95,7 +102,7 @@ export class TicketingReminderScheduler {
   @InstrumentJob('ticketing_reminder_open')
   @Cron('* * * * *', { timeZone: 'Asia/Seoul' })
   async openTimeNotifications(): Promise<number> {
-    if (this.runningOpen) return 0;
+    if (this.shuttingDown || this.runningOpen) return 0;
     this.runningOpen = true;
     try {
       const [pre, general, additional] = await Promise.all([
@@ -115,6 +122,19 @@ export class TicketingReminderScheduler {
       return pre + general + additional;
     } finally {
       this.runningOpen = false;
+    }
+  }
+
+  async onModuleDestroy(): Promise<void> {
+    this.shuttingDown = true;
+    const idle = await waitForIdle(
+      () => this.running1d || this.running30min || this.runningOpen,
+      { timeoutMs: TicketingReminderScheduler.SHUTDOWN_WAIT_MS },
+    );
+    if (!idle) {
+      this.logger.warn(
+        'TicketingReminder: 종료 대기 시간 초과, 진행 중 발송을 남기고 종료',
+      );
     }
   }
 
@@ -145,6 +165,9 @@ export class TicketingReminderScheduler {
     daysUntil: number,
     scheduledAt: Date,
   ): Promise<boolean> {
+    // 종료 중에는 새로 claim하지 않음 → 다음 기동의 다음 틱이 같은 윈도우에서 처리
+    if (this.shuttingDown) return false;
+
     const claimed = await this.dispatchService.tryClaim(
       schedule.id,
       notificationType,
