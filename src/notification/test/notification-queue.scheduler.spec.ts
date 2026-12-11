@@ -5,6 +5,7 @@ import { NotificationService } from '../service/notification.service';
 import { ConcertInfoUpdateType } from '../enums/concert-info-update-type.enum';
 import { SchedulerMetricsService } from 'src/metrics/scheduler-metrics.service';
 import { PartialDispatchError } from '../errors/partial-dispatch.error';
+import { getToken } from '@willsoto/nestjs-prometheus';
 
 describe('NotificationQueueScheduler', () => {
   let scheduler: NotificationQueueScheduler;
@@ -14,14 +15,32 @@ describe('NotificationQueueScheduler', () => {
     concertNotificationQueue: {
       findMany: jest.fn(),
       update: jest.fn().mockResolvedValue({}),
+      count: jest.fn().mockResolvedValue(0),
+      findFirst: jest.fn().mockResolvedValue(null),
     },
   };
+
+  const mockOutcomeCounter = { inc: jest.fn() };
+  const mockPendingGauge = { set: jest.fn() };
+  const mockOldestPendingGauge = { set: jest.fn() };
 
   beforeEach(async () => {
     const module: TestingModule = await Test.createTestingModule({
       providers: [
         NotificationQueueScheduler,
         { provide: PrismaService, useValue: mockPrisma },
+        {
+          provide: getToken('notification_queue_outcome_total'),
+          useValue: mockOutcomeCounter,
+        },
+        {
+          provide: getToken('notification_queue_pending'),
+          useValue: mockPendingGauge,
+        },
+        {
+          provide: getToken('notification_queue_oldest_pending_seconds'),
+          useValue: mockOldestPendingGauge,
+        },
         {
           provide: SchedulerMetricsService,
           useValue: {
@@ -53,6 +72,8 @@ describe('NotificationQueueScheduler', () => {
     notificationService = module.get(NotificationService);
     jest.clearAllMocks();
     mockPrisma.concertNotificationQueue.update.mockResolvedValue({});
+    mockPrisma.concertNotificationQueue.count.mockResolvedValue(0);
+    mockPrisma.concertNotificationQueue.findFirst.mockResolvedValue(null);
   });
 
   it('ARTIST_CONCERT_OPEN 큐 행이면 sendArtistConcertOpenNotification 호출 후 processed=true', async () => {
@@ -387,6 +408,119 @@ describe('NotificationQueueScheduler', () => {
         where: { id: 10 },
         data: { status: 'DONE', processed: true },
       });
+    });
+  });
+
+  describe('메트릭', () => {
+    beforeEach(() => {
+      jest
+        .spyOn((scheduler as any).logger, 'warn')
+        .mockImplementation(() => undefined);
+      jest
+        .spyOn((scheduler as any).logger, 'error')
+        .mockImplementation(() => undefined);
+    });
+
+    afterEach(() => {
+      jest.restoreAllMocks();
+    });
+
+    it('행마다 처리 결과를 event_type과 함께 센다', async () => {
+      (
+        notificationService.sendArtistConcertOpenNotification as jest.Mock
+      ).mockResolvedValueOnce({ sent: 1, failed: 0 });
+      (
+        notificationService.sendArtistConcertOpenNotification as jest.Mock
+      ).mockRejectedValueOnce(new Error('DB 장애'));
+      mockPrisma.concertNotificationQueue.findMany.mockResolvedValue([
+        { id: 1, concertId: 10, eventType: 'ARTIST_CONCERT_OPEN', attempts: 0 },
+        { id: 2, concertId: 20, eventType: 'ARTIST_CONCERT_OPEN', attempts: 0 },
+        {
+          id: 3,
+          concertId: 30,
+          eventType: 'ARTIST_CONCERT_OPEN',
+          attempts: 0,
+          createdAt: new Date(Date.now() - 3 * 24 * 60 * 60 * 1000),
+        },
+      ]);
+
+      await scheduler.processQueue();
+
+      expect(mockOutcomeCounter.inc).toHaveBeenCalledWith({
+        result: 'sent',
+        event_type: 'ARTIST_CONCERT_OPEN',
+      });
+      expect(mockOutcomeCounter.inc).toHaveBeenCalledWith({
+        result: 'retry',
+        event_type: 'ARTIST_CONCERT_OPEN',
+      });
+      expect(mockOutcomeCounter.inc).toHaveBeenCalledWith({
+        result: 'stale',
+        event_type: 'ARTIST_CONCERT_OPEN',
+      });
+    });
+
+    it('DEAD와 일부 발송 실패도 각각 센다', async () => {
+      (notificationService.sendArtistConcertOpenNotification as jest.Mock)
+        .mockRejectedValueOnce(new Error('DB 장애'))
+        .mockRejectedValueOnce(
+          new PartialDispatchError(10, new Error('FCM 장애')),
+        );
+      mockPrisma.concertNotificationQueue.findMany.mockResolvedValue([
+        {
+          id: 1,
+          concertId: 10,
+          eventType: 'ARTIST_CONCERT_OPEN',
+          attempts: NotificationQueueScheduler.MAX_ATTEMPTS - 1,
+        },
+        { id: 2, concertId: 20, eventType: 'ARTIST_CONCERT_OPEN', attempts: 0 },
+      ]);
+
+      await scheduler.processQueue();
+
+      expect(mockOutcomeCounter.inc).toHaveBeenCalledWith({
+        result: 'dead',
+        event_type: 'ARTIST_CONCERT_OPEN',
+      });
+      expect(mockOutcomeCounter.inc).toHaveBeenCalledWith({
+        result: 'partial',
+        event_type: 'ARTIST_CONCERT_OPEN',
+      });
+    });
+
+    it('처리할 행이 없어도 대기 지표를 갱신한다', async () => {
+      mockPrisma.concertNotificationQueue.findMany.mockResolvedValue([]);
+      mockPrisma.concertNotificationQueue.count.mockResolvedValue(3);
+      mockPrisma.concertNotificationQueue.findFirst.mockResolvedValue({
+        createdAt: new Date(Date.now() - 120_000),
+      });
+
+      await scheduler.processQueue();
+
+      expect(mockPendingGauge.set).toHaveBeenCalledWith(3);
+      const oldest = mockOldestPendingGauge.set.mock.calls[0][0];
+      expect(oldest).toBeGreaterThanOrEqual(120);
+      expect(oldest).toBeLessThan(130);
+    });
+
+    it('대기 행이 없으면 가장 오래된 대기 시간은 0', async () => {
+      mockPrisma.concertNotificationQueue.findMany.mockResolvedValue([]);
+
+      await scheduler.processQueue();
+
+      expect(mockPendingGauge.set).toHaveBeenCalledWith(0);
+      expect(mockOldestPendingGauge.set).toHaveBeenCalledWith(0);
+    });
+
+    it('지표 갱신이 실패해도 큐 처리 결과는 그대로 반환한다', async () => {
+      mockPrisma.concertNotificationQueue.findMany.mockResolvedValue([
+        { id: 1, concertId: 10, eventType: 'ARTIST_CONCERT_OPEN', attempts: 0 },
+      ]);
+      mockPrisma.concertNotificationQueue.count.mockRejectedValueOnce(
+        new Error('DB 장애'),
+      );
+
+      await expect(scheduler.processQueue()).resolves.toBe(1);
     });
   });
 });

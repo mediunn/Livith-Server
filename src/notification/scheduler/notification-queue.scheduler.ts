@@ -12,6 +12,10 @@ import { waitForIdle } from '../../common/utils/graceful-drain.util';
 import { computeBackoffDelay } from '../../common/utils/backoff.util';
 import { QueueStatus } from '@prisma/client';
 import { PartialDispatchError } from '../errors/partial-dispatch.error';
+import { InjectMetric } from '@willsoto/nestjs-prometheus';
+import { Counter, Gauge } from 'prom-client';
+
+type QueueOutcome = 'sent' | 'retry' | 'dead' | 'partial' | 'stale';
 
 type QueueRow = {
   id: number;
@@ -46,6 +50,12 @@ export class NotificationQueueScheduler implements OnModuleDestroy {
     private readonly prisma: PrismaService,
     private readonly notificationService: NotificationService,
     readonly schedulerMetrics: SchedulerMetricsService,
+    @InjectMetric('notification_queue_outcome_total')
+    private readonly outcomeCounter: Counter<string>,
+    @InjectMetric('notification_queue_pending')
+    private readonly pendingGauge: Gauge<string>,
+    @InjectMetric('notification_queue_oldest_pending_seconds')
+    private readonly oldestPendingGauge: Gauge<string>,
   ) {}
 
   @InstrumentJob('notification_queue_processor')
@@ -69,6 +79,7 @@ export class NotificationQueueScheduler implements OnModuleDestroy {
       });
 
       if (rows.length === 0) {
+        await this.refreshBacklogGauges();
         return 0;
       }
 
@@ -88,6 +99,7 @@ export class NotificationQueueScheduler implements OnModuleDestroy {
         // 오래된 백로그는 발송 없이 폐기
         if (row.createdAt && new Date(row.createdAt) < staleBefore) {
           await this.markDone(row.id);
+          this.recordOutcome('stale', row);
           discarded++;
           completed++;
           continue;
@@ -96,6 +108,7 @@ export class NotificationQueueScheduler implements OnModuleDestroy {
         try {
           await this.dispatch(row);
           await this.markDone(row.id);
+          this.recordOutcome('sent', row);
           handled++;
         } catch (err) {
           const result = await this.handleFailure(row, err);
@@ -108,6 +121,7 @@ export class NotificationQueueScheduler implements OnModuleDestroy {
       this.logger.log(
         `NotificationQueue: handled=${handled} discarded(stale)=${discarded} retried=${retried} dead=${dead} completed=${completed} total=${rows.length}`,
       );
+      await this.refreshBacklogGauges();
       return completed;
     } finally {
       this.isRunning = false;
@@ -171,6 +185,7 @@ export class NotificationQueueScheduler implements OnModuleDestroy {
         `NotificationQueue id=${row.id} 일부 발송 후 실패, 중복 방지를 위해 재시도 안 함: ${message}`,
       );
       await this.markDone(row.id, lastError);
+      this.recordOutcome('partial', row);
       return QueueStatus.DONE;
     }
 
@@ -188,6 +203,7 @@ export class NotificationQueueScheduler implements OnModuleDestroy {
           lastError,
         },
       });
+      this.recordOutcome('dead', row);
       return QueueStatus.DEAD;
     }
 
@@ -208,7 +224,36 @@ export class NotificationQueueScheduler implements OnModuleDestroy {
         nextRetryAt: new Date(Date.now() + delay),
       },
     });
+    this.recordOutcome('retry', row);
     return 'RETRY';
+  }
+
+  private recordOutcome(result: QueueOutcome, row: QueueRow): void {
+    this.outcomeCounter.inc({ result, event_type: row.eventType });
+  }
+
+  /** 대기 행 수와 가장 오래된 대기 시간을 갱신한다. 실패해도 큐 처리에는 영향을 주지 않는다 */
+  private async refreshBacklogGauges(): Promise<void> {
+    try {
+      const [pending, oldest] = await Promise.all([
+        this.prisma.concertNotificationQueue.count({
+          where: { status: QueueStatus.PENDING },
+        }),
+        this.prisma.concertNotificationQueue.findFirst({
+          where: { status: QueueStatus.PENDING },
+          orderBy: { id: 'asc' },
+          select: { createdAt: true },
+        }),
+      ]);
+      this.pendingGauge.set(pending);
+      this.oldestPendingGauge.set(
+        oldest ? (Date.now() - oldest.createdAt.getTime()) / 1000 : 0,
+      );
+    } catch (err) {
+      this.logger.warn(
+        `NotificationQueue 대기 지표 갱신 실패: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
   }
 
   // processed는 legacy(v4) 서버와의 호환을 위해 status와 같이 맞춘다
