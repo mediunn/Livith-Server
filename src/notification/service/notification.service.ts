@@ -18,6 +18,7 @@ import { EntryAlertResponseDto } from '../dto/response/entry-alert-response.dto'
 import { EntryAlertService } from './entry-alert.service';
 import { SeedEntryAlertKind } from '../dto/request/seed-entry-alert.dto';
 
+import { PartialDispatchError } from '../errors/partial-dispatch.error';
 @Injectable()
 export class NotificationService {
   constructor(
@@ -172,22 +173,30 @@ export class NotificationService {
     let totalSent = 0;
     let totalFailed = 0;
 
-    await BatchProcessor.processInChunks(
-      userIds,
-      NOTIFICATION_BATCH_SIZE,
-      async (batchUserIds) => {
-        const result = await this.sendPushNotification({
-          type,
-          title: message.title,
-          content: message.content,
-          targetId,
-          scheduleId: params.scheduleId,
-          userIds: batchUserIds,
-        });
-        totalSent += result.sent;
-        totalFailed += result.failed;
-      },
-    );
+    // 첫 배치를 보내기 시작한 뒤의 실패는 재시도하면 중복 발송이 된다
+    let pushStarted = false;
+    try {
+      await BatchProcessor.processInChunks(
+        userIds,
+        NOTIFICATION_BATCH_SIZE,
+        async (batchUserIds) => {
+          pushStarted = true;
+          const result = await this.sendPushNotification({
+            type,
+            title: message.title,
+            content: message.content,
+            targetId,
+            scheduleId: params.scheduleId,
+            userIds: batchUserIds,
+          });
+          totalSent += result.sent;
+          totalFailed += result.failed;
+        },
+      );
+    } catch (err) {
+      if (pushStarted) throw new PartialDispatchError(totalSent, err);
+      throw err;
+    }
 
     return { sent: totalSent, failed: totalFailed };
   }

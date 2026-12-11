@@ -4,6 +4,7 @@ import { PrismaService } from 'prisma/prisma.service';
 import { NotificationService } from '../service/notification.service';
 import { ConcertInfoUpdateType } from '../enums/concert-info-update-type.enum';
 import { SchedulerMetricsService } from 'src/metrics/scheduler-metrics.service';
+import { PartialDispatchError } from '../errors/partial-dispatch.error';
 
 describe('NotificationQueueScheduler', () => {
   let scheduler: NotificationQueueScheduler;
@@ -71,7 +72,7 @@ describe('NotificationQueueScheduler', () => {
     ).toHaveBeenCalledWith(10);
     expect(mockPrisma.concertNotificationQueue.update).toHaveBeenCalledWith({
       where: { id: 1 },
-      data: { processed: true },
+      data: { status: 'DONE', processed: true },
     });
   });
 
@@ -92,7 +93,7 @@ describe('NotificationQueueScheduler', () => {
     ).toHaveBeenCalledWith(20, ConcertInfoUpdateType.CONCERT_DETAIL);
     expect(mockPrisma.concertNotificationQueue.update).toHaveBeenCalledWith({
       where: { id: 2 },
-      data: { processed: true },
+      data: { status: 'DONE', processed: true },
     });
   });
 
@@ -164,7 +165,7 @@ describe('NotificationQueueScheduler', () => {
     ).toHaveBeenCalledWith(60, ConcertInfoUpdateType.TICKET);
     expect(mockPrisma.concertNotificationQueue.update).toHaveBeenCalledWith({
       where: { id: 6 },
-      data: { processed: true },
+      data: { status: 'DONE', processed: true },
     });
   });
 
@@ -186,7 +187,7 @@ describe('NotificationQueueScheduler', () => {
     ).not.toHaveBeenCalled();
     expect(mockPrisma.concertNotificationQueue.update).toHaveBeenCalledWith({
       where: { id: 7 },
-      data: { processed: true },
+      data: { status: 'DONE', processed: true },
     });
   });
 
@@ -208,31 +209,7 @@ describe('NotificationQueueScheduler', () => {
     );
     expect(mockPrisma.concertNotificationQueue.update).toHaveBeenCalledWith({
       where: { id: 8 },
-      data: { processed: true },
-    });
-  });
-
-  it('dispatch 실패해도 processed=true (head-of-line 블로킹 방지)', async () => {
-    jest
-      .spyOn((scheduler as any).logger, 'warn')
-      .mockImplementation(() => undefined);
-    (
-      notificationService.sendArtistConcertOpenNotification as jest.Mock
-    ).mockRejectedValueOnce(new Error('boom'));
-    mockPrisma.concertNotificationQueue.findMany.mockResolvedValue([
-      {
-        id: 9,
-        concertId: 90,
-        eventType: 'ARTIST_CONCERT_OPEN',
-        processed: false,
-      },
-    ]);
-
-    await scheduler.processQueue();
-
-    expect(mockPrisma.concertNotificationQueue.update).toHaveBeenCalledWith({
-      where: { id: 9 },
-      data: { processed: true },
+      data: { status: 'DONE', processed: true },
     });
   });
 
@@ -283,7 +260,7 @@ describe('NotificationQueueScheduler', () => {
     expect(mockPrisma.concertNotificationQueue.update).toHaveBeenCalledTimes(1);
     expect(mockPrisma.concertNotificationQueue.update).toHaveBeenCalledWith({
       where: { id: 1 },
-      data: { processed: true },
+      data: { status: 'DONE', processed: true },
     });
   });
 
@@ -292,5 +269,124 @@ describe('NotificationQueueScheduler', () => {
 
     await expect(scheduler.processQueue()).resolves.toBe(0);
     expect(mockPrisma.concertNotificationQueue.findMany).not.toHaveBeenCalled();
+  });
+
+  describe('재시도와 DLQ', () => {
+    const failingRow = (attempts: number) => ({
+      id: 9,
+      concertId: 90,
+      eventType: 'ARTIST_CONCERT_OPEN',
+      attempts,
+    });
+
+    beforeEach(() => {
+      jest
+        .spyOn((scheduler as any).logger, 'warn')
+        .mockImplementation(() => undefined);
+      jest
+        .spyOn((scheduler as any).logger, 'error')
+        .mockImplementation(() => undefined);
+    });
+
+    afterEach(() => {
+      jest.restoreAllMocks();
+    });
+
+    it('재시도 시각이 된 PENDING 행만 조회한다', async () => {
+      mockPrisma.concertNotificationQueue.findMany.mockResolvedValue([]);
+
+      await scheduler.processQueue();
+
+      expect(mockPrisma.concertNotificationQueue.findMany).toHaveBeenCalledWith(
+        expect.objectContaining({
+          where: { status: 'PENDING', nextRetryAt: { lte: expect.any(Date) } },
+        }),
+      );
+    });
+
+    it('발송 실패하면 attempts를 올리고 백오프 뒤로 재시도를 미룬다', async () => {
+      jest.spyOn(Math, 'random').mockReturnValue(0); // equal jitter 최소값
+      (
+        notificationService.sendArtistConcertOpenNotification as jest.Mock
+      ).mockRejectedValueOnce(new Error('DB 장애'));
+      mockPrisma.concertNotificationQueue.findMany.mockResolvedValue([
+        failingRow(1),
+      ]);
+
+      const before = Date.now();
+      await scheduler.processQueue();
+
+      const call = mockPrisma.concertNotificationQueue.update.mock.calls[0][0];
+      expect(call.where).toEqual({ id: 9 });
+      expect(call.data).toMatchObject({ attempts: 2, lastError: 'DB 장애' });
+      expect(call.data.status).toBeUndefined();
+      // 2번째 시도 실패 → 기본 2분, equal jitter 최소값은 1분
+      expect(call.data.nextRetryAt.getTime() - before).toBeGreaterThanOrEqual(
+        60_000,
+      );
+    });
+
+    it('최대 시도 횟수에 도달하면 DEAD로 옮긴다', async () => {
+      (
+        notificationService.sendArtistConcertOpenNotification as jest.Mock
+      ).mockRejectedValueOnce(new Error('DB 장애'));
+      mockPrisma.concertNotificationQueue.findMany.mockResolvedValue([
+        failingRow(NotificationQueueScheduler.MAX_ATTEMPTS - 1),
+      ]);
+
+      await scheduler.processQueue();
+
+      expect(mockPrisma.concertNotificationQueue.update).toHaveBeenCalledWith({
+        where: { id: 9 },
+        data: {
+          status: 'DEAD',
+          processed: true,
+          attempts: NotificationQueueScheduler.MAX_ATTEMPTS,
+          lastError: 'DB 장애',
+        },
+      });
+    });
+
+    it('일부 유저에게 발송된 뒤 실패하면 중복 방지를 위해 재시도하지 않는다', async () => {
+      (
+        notificationService.sendArtistConcertOpenNotification as jest.Mock
+      ).mockRejectedValueOnce(
+        new PartialDispatchError(500, new Error('FCM 장애')),
+      );
+      mockPrisma.concertNotificationQueue.findMany.mockResolvedValue([
+        failingRow(0),
+      ]);
+
+      await scheduler.processQueue();
+
+      expect(mockPrisma.concertNotificationQueue.update).toHaveBeenCalledWith({
+        where: { id: 9 },
+        data: expect.objectContaining({ status: 'DONE', processed: true }),
+      });
+      const data =
+        mockPrisma.concertNotificationQueue.update.mock.calls[0][0].data;
+      expect(data.attempts).toBeUndefined();
+    });
+
+    it('한 행이 실패해도 다음 행은 계속 처리한다', async () => {
+      (
+        notificationService.sendArtistConcertOpenNotification as jest.Mock
+      ).mockRejectedValueOnce(new Error('DB 장애'));
+      mockPrisma.concertNotificationQueue.findMany.mockResolvedValue([
+        failingRow(0),
+        {
+          id: 10,
+          concertId: 100,
+          eventType: 'ARTIST_CONCERT_OPEN',
+          attempts: 0,
+        },
+      ]);
+
+      await expect(scheduler.processQueue()).resolves.toBe(2);
+      expect(mockPrisma.concertNotificationQueue.update).toHaveBeenCalledWith({
+        where: { id: 10 },
+        data: { status: 'DONE', processed: true },
+      });
+    });
   });
 });
