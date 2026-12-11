@@ -61,7 +61,7 @@ NestJS modular architecture with 17 feature modules registered in `src/app.modul
 - **Error codes** (`enums/error-code.enum.ts`) - Centralized error code definitions.
 - **Pipes** (`pipes/parse-positive-int.pipe.ts`) - 양수 정수 path/query 파싱.
 - **Utils** (`utils/`) - `date.util` (dayjs 래퍼, D-day 계산 등), `concert.util`, `artist-name.util`, `batch-processor.util`, `cookie.util`, `sendPostMessagePayload`.
-- **API prefix** (`constants/api-prefix.ts`) - Currently `api/v6`.
+- **API prefix** (`constants/api-prefix.ts`) - Currently `api/v7`.
 
 ### Database
 
@@ -87,7 +87,7 @@ NestJS modular architecture with 17 feature modules registered in `src/app.modul
 
 ### Git
 
-- **Branches**: `main` (production v6), `develop` (development/PRs target here), `legacy` (production v4, port 3000 유지용)
+- **Branches**: `main` (production v7), `develop` (development/PRs target here), `legacy` (production v6, port 3000 유지용)
 - **Branch naming**: `{type}/#{issue-number}-description` (e.g., `feat/#123-user-login-api`)
 - **Commit format**: `{emoji} {type}: description`
   - `✨ feat:` / `🐛 fix:` / `📝 docs:` / `♻️ refactor:` / `🎨 style:` / `🔧 chore:` / `🔥 remove:` / `🚀 deploy:`
