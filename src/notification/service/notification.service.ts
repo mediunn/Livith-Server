@@ -127,6 +127,7 @@ export class NotificationService {
     scheduleId?: number;
     userIds: number[];
     skipUserFilter?: boolean;
+    onBeforeSend?: () => void;
   }): Promise<{ sent: number; failed: number }> {
     const result = await this.pushSenderService.sendPushNotification(params);
 
@@ -173,14 +174,13 @@ export class NotificationService {
     let totalSent = 0;
     let totalFailed = 0;
 
-    // 첫 배치를 보내기 시작한 뒤의 실패는 재시도하면 중복 발송이 된다
-    let pushStarted = false;
+    // FCM을 한 번이라도 호출한 뒤의 실패는 재시도하면 중복 발송이 된다
+    let fcmAttempted = false;
     try {
       await BatchProcessor.processInChunks(
         userIds,
         NOTIFICATION_BATCH_SIZE,
         async (batchUserIds) => {
-          pushStarted = true;
           const result = await this.sendPushNotification({
             type,
             title: message.title,
@@ -188,13 +188,16 @@ export class NotificationService {
             targetId,
             scheduleId: params.scheduleId,
             userIds: batchUserIds,
+            onBeforeSend: () => {
+              fcmAttempted = true;
+            },
           });
           totalSent += result.sent;
           totalFailed += result.failed;
         },
       );
     } catch (err) {
-      if (pushStarted) throw new PartialDispatchError(totalSent, err);
+      if (fcmAttempted) throw new PartialDispatchError(totalSent, err);
       throw err;
     }
 

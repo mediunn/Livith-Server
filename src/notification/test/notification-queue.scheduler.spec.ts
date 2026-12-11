@@ -320,7 +320,11 @@ describe('NotificationQueueScheduler', () => {
 
       expect(mockPrisma.concertNotificationQueue.findMany).toHaveBeenCalledWith(
         expect.objectContaining({
-          where: { status: 'PENDING', nextRetryAt: { lte: expect.any(Date) } },
+          where: {
+            status: 'PENDING',
+            processed: false,
+            nextRetryAt: { lte: expect.any(Date) },
+          },
         }),
       );
     });
@@ -521,6 +525,39 @@ describe('NotificationQueueScheduler', () => {
       );
 
       await expect(scheduler.processQueue()).resolves.toBe(1);
+    });
+
+    it('처리할 수 없는 eventType은 sent가 아니라 unhandled로 센다', async () => {
+      mockPrisma.concertNotificationQueue.findMany.mockResolvedValue([
+        { id: 1, concertId: 10, eventType: 'UNKNOWN_EVENT', attempts: 0 },
+      ]);
+
+      await scheduler.processQueue();
+
+      expect(mockOutcomeCounter.inc).toHaveBeenCalledWith({
+        result: 'unhandled',
+        event_type: 'UNKNOWN_EVENT',
+      });
+      expect(mockOutcomeCounter.inc).not.toHaveBeenCalledWith(
+        expect.objectContaining({ result: 'sent' }),
+      );
+    });
+
+    it('대기 지표는 구버전이 처리한 행(processed=true)을 빼고 센다', async () => {
+      mockPrisma.concertNotificationQueue.findMany.mockResolvedValue([]);
+
+      await scheduler.processQueue();
+
+      expect(mockPrisma.concertNotificationQueue.count).toHaveBeenCalledWith({
+        where: { status: 'PENDING', processed: false },
+      });
+      expect(
+        mockPrisma.concertNotificationQueue.findFirst,
+      ).toHaveBeenCalledWith(
+        expect.objectContaining({
+          where: { status: 'PENDING', processed: false },
+        }),
+      );
     });
   });
 });

@@ -224,7 +224,7 @@ const notificationQueueMetricProviders: Provider[] = [
   makeCounterProvider({
     name: 'notification_queue_outcome_total',
     help: '알림 큐 행 처리 결과',
-    labelNames: ['result', 'event_type'], // sent | retry | dead | partial | stale
+    labelNames: ['result', 'event_type'], // sent | unhandled | retry | dead | partial | stale
   }),
   makeGaugeProvider({
     name: 'notification_queue_pending',

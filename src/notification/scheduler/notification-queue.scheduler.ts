@@ -15,7 +15,13 @@ import { PartialDispatchError } from '../errors/partial-dispatch.error';
 import { InjectMetric } from '@willsoto/nestjs-prometheus';
 import { Counter, Gauge } from 'prom-client';
 
-type QueueOutcome = 'sent' | 'retry' | 'dead' | 'partial' | 'stale';
+type QueueOutcome =
+  | 'sent'
+  | 'unhandled'
+  | 'retry'
+  | 'dead'
+  | 'partial'
+  | 'stale';
 
 type QueueRow = {
   id: number;
@@ -72,6 +78,8 @@ export class NotificationQueueScheduler implements OnModuleDestroy {
       const rows = await this.prisma.concertNotificationQueue.findMany({
         where: {
           status: QueueStatus.PENDING,
+          // 구버전 작업자가 처리한 행(processed=true)은 다시 발송하지 않는다
+          processed: false,
           nextRetryAt: { lte: new Date() },
         },
         orderBy: { id: 'asc' },
@@ -106,9 +114,9 @@ export class NotificationQueueScheduler implements OnModuleDestroy {
         }
 
         try {
-          await this.dispatch(row);
+          const sent = await this.dispatch(row);
           await this.markDone(row.id);
-          this.recordOutcome('sent', row);
+          this.recordOutcome(sent ? 'sent' : 'unhandled', row);
           handled++;
         } catch (err) {
           const result = await this.handleFailure(row, err);
@@ -140,12 +148,12 @@ export class NotificationQueueScheduler implements OnModuleDestroy {
     }
   }
 
-  private async dispatch(row: QueueRow): Promise<void> {
+  private async dispatch(row: QueueRow): Promise<boolean> {
     if (row.eventType === CONCERT_NOTIFICATION_EVENT_TYPE.ARTIST_CONCERT_OPEN) {
       await this.notificationService.sendArtistConcertOpenNotification(
         row.concertId,
       );
-      return;
+      return true;
     }
 
     if (row.eventType.startsWith('CONCERT_INFO_UPDATE')) {
@@ -156,7 +164,7 @@ export class NotificationQueueScheduler implements OnModuleDestroy {
           row.concertId,
           updateType,
         );
-        return;
+        return true;
       }
     }
 
@@ -164,6 +172,7 @@ export class NotificationQueueScheduler implements OnModuleDestroy {
     this.logger.warn(
       `NotificationQueue id=${row.id} unhandled eventType=${row.eventType} → 폐기`,
     );
+    return false;
   }
 
   /**
@@ -237,10 +246,10 @@ export class NotificationQueueScheduler implements OnModuleDestroy {
     try {
       const [pending, oldest] = await Promise.all([
         this.prisma.concertNotificationQueue.count({
-          where: { status: QueueStatus.PENDING },
+          where: { status: QueueStatus.PENDING, processed: false },
         }),
         this.prisma.concertNotificationQueue.findFirst({
-          where: { status: QueueStatus.PENDING },
+          where: { status: QueueStatus.PENDING, processed: false },
           orderBy: { id: 'asc' },
           select: { createdAt: true },
         }),
