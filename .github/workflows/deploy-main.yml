@@ -169,6 +169,9 @@ jobs:
         id: prisma-changes
         uses: dorny/paths-filter@v3
         with:
+          # base 미지정 시 기본 브랜치(develop)가 아닌 브랜치 push는 develop과 비교돼
+          # develop→main 머지에서 prisma 변경이 감지되지 않는다. push 직전 커밋과 비교.
+          base: ${{ github.event.before }}
           filters: |
             prisma:
               - 'prisma/**'
