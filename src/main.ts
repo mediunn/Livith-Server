@@ -57,9 +57,13 @@ async function bootstrap() {
       resave: false,
       saveUninitialized: false,
       cookie: {
-        maxAge: 1000 * 60 * 60 * 24,
+        maxAge: 1000 * 60 * 60 * 24, // 1일
         secure: process.env.NODE_ENV === 'production',
-      }, // 1일
+        // 애플 웹 로그인 콜백은 appleid.apple.com → 서버 cross-site POST(form_post)라
+        // Lax(브라우저 기본값)면 세션 쿠키가 빠져 nonce 검증이 실패한다.
+        // SameSite=None은 Secure 필수 → HTTPS(production)에서만 적용, 그 외는 Lax 유지.
+        sameSite: process.env.NODE_ENV === 'production' ? 'none' : 'lax',
+      },
     }),
   );
   const expressApp = app.getHttpAdapter().getInstance();
