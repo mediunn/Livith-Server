@@ -6,7 +6,6 @@ export type ExternalApi =
   | 'apple'
   | 'instagram';
 
-/** 호스트가 정확히 일치해야 하는 API */
 const HOST_MAP: Record<string, ExternalApi> = {
   'ws.audioscrobbler.com': 'lastfm',
   'api.spotify.com': 'spotify',
