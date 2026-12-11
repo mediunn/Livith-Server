@@ -30,6 +30,8 @@ export const ErrorMessages: Record<ErrorCode, string> = {
   [ErrorCode.COMMENT_DELETE_FORBIDDEN]: '본인의 댓글만 삭제할 수 있습니다.',
   [ErrorCode.WITHDRAWAL_PERIOD_NOT_PASSED]: '탈퇴 후 7일이 지나지 않았어요.',
   [ErrorCode.KAKAO_USER_INFO_FETCH_HEAD]: '카카오 사용자 정보 조회 실패',
+  [ErrorCode.IMAGE_PROXY_FORBIDDEN_REDIRECT]:
+    '허용되지 않은 호스트로 리다이렉트되었습니다.',
 
   // Unauthorized
   [ErrorCode.APPLE_KEY_NOT_FOUND]: 'Apple key not found',
@@ -41,4 +43,7 @@ export const ErrorMessages: Record<ErrorCode, string> = {
 
   // Internal Server Error
   [ErrorCode.INTERNAL_SERVER_ERROR]: '서버 에러가 발생했습니다.',
+
+  // Bad Gateway
+  [ErrorCode.IMAGE_PROXY_BAD_UPSTREAM]: '이미지를 가져오지 못했습니다.',
 };

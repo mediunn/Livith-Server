@@ -116,7 +116,7 @@ describe('Bottleneck', () => {
       expect(fn).toHaveBeenCalledTimes(2);
     });
 
-    it('지수 백오프: retryDelay * 2^attempt 간격으로 재시도', async () => {
+    it('지수 백오프(jitter: none): retryDelay * 2^attempt 간격으로 재시도', async () => {
       const delays: number[] = [];
       let lastTime = Date.now();
 
@@ -131,6 +131,7 @@ describe('Bottleneck', () => {
         minTime: 0,
         maxRetries: 2,
         retryDelay: 100,
+        jitter: 'none',
       });
 
       const assertion = bottleneck.schedule(fn).catch(() => {});
@@ -140,6 +141,50 @@ describe('Bottleneck', () => {
       // 1차 재시도: 100ms, 2차 재시도: 200ms
       expect(delays[1]).toBeGreaterThanOrEqual(100);
       expect(delays[2]).toBeGreaterThanOrEqual(200);
+    });
+    function recordRetryDelays(jitter: 'full' | 'equal') {
+      const delays: number[] = [];
+      let lastTime = Date.now();
+      const fn = jest.fn().mockImplementation(() => {
+        delays.push(Date.now() - lastTime);
+        lastTime = Date.now();
+        return Promise.reject(new Error('fail'));
+      });
+      const bottleneck = new Bottleneck({
+        maxConcurrent: 1,
+        minTime: 0,
+        maxRetries: 2,
+        retryDelay: 100,
+        jitter,
+      });
+      const done = bottleneck.schedule(fn).catch(() => {});
+      return { delays, done };
+    }
+
+    it('jitter: full(기본값)이면 0 ~ retryDelay * 2^attempt 사이 랜덤 대기', async () => {
+      jest.spyOn(Math, 'random').mockReturnValue(0.5);
+
+      const { delays, done } = recordRetryDelays('full');
+      await jest.runAllTimersAsync();
+      await done;
+
+      // random=0.5 → 1차: 100*0.5=50ms, 2차: 200*0.5=100ms
+      expect(delays[1]).toBe(50);
+      expect(delays[2]).toBe(100);
+      jest.restoreAllMocks();
+    });
+
+    it('jitter: equal이면 최소 절반은 대기를 보장', async () => {
+      jest.spyOn(Math, 'random').mockReturnValue(0);
+
+      const { delays, done } = recordRetryDelays('equal');
+      await jest.runAllTimersAsync();
+      await done;
+
+      // random=0 → 1차: 100/2=50ms, 2차: 200/2=100ms
+      expect(delays[1]).toBe(50);
+      expect(delays[2]).toBe(100);
+      jest.restoreAllMocks();
     });
 
     it('isRetryable: false인 에러는 maxRetries 무시하고 즉시 reject', async () => {
@@ -239,6 +284,77 @@ describe('Bottleneck', () => {
 
       resolveFirst!();
       await jest.runAllTimersAsync();
+    });
+  });
+
+  describe('retry + minTime', () => {
+    afterEach(() => {
+      jest.restoreAllMocks();
+    });
+
+    it('jitter로 대기가 짧아져도 재시도는 minTime 간격 뒤에 시작한다', async () => {
+      // LastFM과 같은 설정: minTime 200ms, retryDelay 500ms, full jitter
+      jest.spyOn(Math, 'random').mockReturnValue(0.1); // 1차 대기 = 50ms
+      const startTimes: number[] = [];
+      const fn = jest
+        .fn()
+        .mockImplementationOnce(async () => {
+          startTimes.push(Date.now());
+          throw new Error('rate limit');
+        })
+        .mockImplementationOnce(async () => {
+          startTimes.push(Date.now());
+          return 'ok';
+        });
+
+      const bottleneck = new Bottleneck({
+        maxConcurrent: 3,
+        minTime: 200,
+        maxRetries: 2,
+        retryDelay: 500,
+      });
+
+      const promise = bottleneck.schedule(fn);
+      await jest.runAllTimersAsync();
+
+      await expect(promise).resolves.toBe('ok');
+      expect(startTimes[1] - startTimes[0]).toBeGreaterThanOrEqual(200);
+    });
+
+    it('동시에 재시도하는 요청들도 서로 minTime 간격을 지킨다', async () => {
+      jest.spyOn(Math, 'random').mockReturnValue(0); // jitter 대기 0ms
+      const startTimes: number[] = [];
+      const makeFn = () =>
+        jest
+          .fn()
+          .mockImplementationOnce(async () => {
+            startTimes.push(Date.now());
+            throw new Error('rate limit');
+          })
+          .mockImplementationOnce(async () => {
+            startTimes.push(Date.now());
+            return 'ok';
+          });
+
+      const bottleneck = new Bottleneck({
+        maxConcurrent: 3,
+        minTime: 100,
+        maxRetries: 1,
+        retryDelay: 100,
+      });
+
+      const all = Promise.all([
+        bottleneck.schedule(makeFn()),
+        bottleneck.schedule(makeFn()),
+        bottleneck.schedule(makeFn()),
+      ]);
+      await jest.runAllTimersAsync();
+      await all;
+
+      const sorted = [...startTimes].sort((a, b) => a - b);
+      for (let i = 1; i < sorted.length; i++) {
+        expect(sorted[i] - sorted[i - 1]).toBeGreaterThanOrEqual(100);
+      }
     });
   });
 });

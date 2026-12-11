@@ -468,4 +468,58 @@ describe('TicketingReminderScheduler', () => {
       );
     });
   });
+
+  describe('병렬 발송과 graceful shutdown', () => {
+    it('한 분기 조회가 실패해도 나머지 분기 발송 결과는 반환한다', async () => {
+      mockPrisma.schedule.findMany
+        .mockResolvedValueOnce([
+          {
+            id: 501,
+            concertId: 1,
+            concert: { id: 1, title: 'a' },
+            scheduledAt: new Date(),
+          },
+        ])
+        .mockRejectedValueOnce(new Error('DB 장애'))
+        .mockResolvedValueOnce([]);
+
+      await expect(scheduler.oneDayBeforeNotification()).resolves.toBe(1);
+    });
+
+    it('한 분기가 실패해도 다른 분기가 끝날 때까지 종료 훅이 기다린다', async () => {
+      let releasePre!: () => void;
+      const prePending = new Promise<void>((r) => (releasePre = r));
+
+      mockPrisma.schedule.findMany
+        .mockImplementationOnce(async () => {
+          await prePending;
+          return [];
+        })
+        .mockRejectedValueOnce(new Error('DB 장애'))
+        .mockResolvedValueOnce([]);
+
+      const run = scheduler.oneDayBeforeNotification();
+      // GENERAL 분기 reject가 처리될 시간을 준다
+      await new Promise((r) => setImmediate(r));
+
+      let destroyed = false;
+      const destroy = scheduler.onModuleDestroy().then(() => {
+        destroyed = true;
+      });
+      await new Promise((r) => setTimeout(r, 300));
+      expect(destroyed).toBe(false);
+
+      releasePre();
+      await run;
+      await destroy;
+      expect(destroyed).toBe(true);
+    });
+
+    it('종료 중에는 새 틱을 실행하지 않는다', async () => {
+      await scheduler.onModuleDestroy();
+
+      await expect(scheduler.thirtyMinBeforeNotifications()).resolves.toBe(0);
+      expect(mockPrisma.schedule.findMany).not.toHaveBeenCalled();
+    });
+  });
 });
