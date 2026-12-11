@@ -1,10 +1,9 @@
-/**
- * 재시도 대기 시간에 섞는 랜덤 방식
- * - none : delay = base * 2^attempt (고정)
- * - full : delay = random(0, base * 2^attempt)  ← AWS 권장 기본값
- * - equal: delay = base * 2^attempt / 2 + random(0, base * 2^attempt / 2) (최소 대기 보장)
- */
-export type JitterStrategy = 'none' | 'full' | 'equal';
+import {
+  computeBackoffDelay,
+  JitterStrategy,
+} from 'src/common/utils/backoff.util';
+
+export type { JitterStrategy };
 
 export interface BottleneckOptions {
   /** 최대 동시 실행 수(Token Bucket)*/
@@ -114,20 +113,12 @@ export class Bottleneck {
     }
   }
 
-  /**
-   * 지수 백오프 + Jitter: 동시에 실패한 요청들이 같은 시각에 재시도하는 것(Thundering Herd)을 막는다.
-   */
   private computeDelay(attempt: number): number {
-    const base = this.options.retryDelay * Math.pow(2, attempt);
-    switch (this.options.jitter ?? 'full') {
-      case 'none':
-        return base;
-      case 'equal':
-        return base / 2 + Math.random() * (base / 2);
-      case 'full':
-      default:
-        return Math.random() * base;
-    }
+    return computeBackoffDelay(
+      attempt,
+      this.options.retryDelay,
+      this.options.jitter,
+    );
   }
 
   /** 대기 중인 요청 수 (디버그용) */

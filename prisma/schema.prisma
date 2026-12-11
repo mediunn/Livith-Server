@@ -461,13 +461,18 @@ model NotificationHistories {
 }
 
 model ConcertNotificationQueue {
-  id        Int      @id @default(autoincrement())
-  concertId Int      @map("concert_id")
-  eventType String   @map("event_type") @db.VarChar(50)
-  createdAt DateTime @default(now()) @map("created_at")
-  processed Boolean  @default(false) @map("processed")
+  id          Int         @id @default(autoincrement())
+  concertId   Int         @map("concert_id")
+  eventType   String      @map("event_type") @db.VarChar(50)
+  createdAt   DateTime    @default(now()) @map("created_at")
+  processed   Boolean     @default(false) @map("processed")
+  status      QueueStatus @default(PENDING)
+  attempts    Int         @default(0)
+  nextRetryAt DateTime    @default(now()) @map("next_retry_at")
+  lastError   String?     @map("last_error") @db.VarChar(500)
 
   @@index([processed, createdAt])
+  @@index([status, nextRetryAt])
   @@map("concert_notification_queue")
 }
 
@@ -580,6 +585,12 @@ enum ConcertStatus {
   UPCOMING
   COMPLETED
   CANCELED
+}
+
+enum QueueStatus {
+  PENDING
+  DONE
+  DEAD
 }
 
 enum DispatchStatus {

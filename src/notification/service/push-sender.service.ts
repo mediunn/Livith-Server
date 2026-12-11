@@ -53,6 +53,7 @@ export class PushSenderService {
     scheduleId?: number;
     userIds: number[];
     skipUserFilter?: boolean;
+    onBeforeSend?: () => void;
   }): Promise<{
     sent: number;
     failed: number;
@@ -114,6 +115,7 @@ export class PushSenderService {
     this.sentCounter.inc({ notification_type: type }, tokens.length);
     this.batchSizeHistogram.observe({ notification_type: type }, tokens.length);
 
+    params.onBeforeSend?.();
     const endTimer = this.sendDuration.startTimer({ notification_type: type });
 
     const { successCount, failedTokens } = await this.sendFcmMulticast(

@@ -10,6 +10,7 @@ import { NotificationHistoryService } from '../service/notification-history.serv
 import { PushSenderService } from '../service/push-sender.service';
 import { NotificationStrategyService } from '../strategies/notification-strategy.service';
 import { EntryAlertService } from '../service/entry-alert.service';
+import { PartialDispatchError } from '../errors/partial-dispatch.error';
 
 describe('NotificationService', () => {
   let service: NotificationService;
@@ -217,6 +218,71 @@ describe('NotificationService', () => {
       await service.sendArtistConcertOpenNotification(999);
 
       expect(sendSpy).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('sendNotificationByStrategy 실패 구분', () => {
+    const message = { title: 't', content: 'c' };
+
+    it('푸시를 보내기 전 단계에서 실패하면 원래 에러를 그대로 던진다', async () => {
+      const original = new Error('대상 조회 실패');
+      mockStrategy.getTargetUserIds.mockRejectedValueOnce(original);
+
+      await expect(service.sendArtistConcertOpenNotification(1)).rejects.toBe(
+        original,
+      );
+    });
+
+    it('첫 배치 발송 이후 실패하면 PartialDispatchError로 감싼다', async () => {
+      // 1000명 단위 배치 → 1001명이면 2번째 배치에서 실패
+      mockStrategy.getTargetUserIds.mockResolvedValue(
+        Array.from({ length: 1001 }, (_, i) => i + 1),
+      );
+      mockStrategy.buildMessage.mockResolvedValue(message);
+      jest
+        .spyOn(service, 'sendPushNotification')
+        .mockImplementationOnce(async (p) => {
+          p.onBeforeSend?.();
+          return { sent: 1000, failed: 0 };
+        })
+        .mockRejectedValueOnce(new Error('DB 장애'));
+
+      const err = await service
+        .sendArtistConcertOpenNotification(1)
+        .catch((e) => e);
+
+      expect(err).toBeInstanceOf(PartialDispatchError);
+      expect(err.sent).toBe(1000);
+    });
+
+    it('첫 배치에서 FCM 호출 전에 실패하면 원래 에러를 그대로 던진다', async () => {
+      mockStrategy.getTargetUserIds.mockResolvedValue([1, 2]);
+      mockStrategy.buildMessage.mockResolvedValue(message);
+      const original = new Error('알림 설정 조회 실패');
+      jest
+        .spyOn(service, 'sendPushNotification')
+        .mockRejectedValueOnce(original);
+
+      await expect(service.sendArtistConcertOpenNotification(1)).rejects.toBe(
+        original,
+      );
+    });
+
+    it('FCM 호출 후 이력 저장에서 실패하면 PartialDispatchError로 감싼다', async () => {
+      mockStrategy.getTargetUserIds.mockResolvedValue([1, 2]);
+      mockStrategy.buildMessage.mockResolvedValue(message);
+      jest
+        .spyOn(service, 'sendPushNotification')
+        .mockImplementationOnce(async (p) => {
+          p.onBeforeSend?.();
+          throw new Error('이력 저장 실패');
+        });
+
+      const err = await service
+        .sendArtistConcertOpenNotification(1)
+        .catch((e) => e);
+
+      expect(err).toBeInstanceOf(PartialDispatchError);
     });
   });
 });
