@@ -254,4 +254,43 @@ describe('NotificationQueueScheduler', () => {
       1,
     );
   });
+
+  it('모든 행을 처리하면 처리한 행 수를 반환한다', async () => {
+    mockPrisma.concertNotificationQueue.findMany.mockResolvedValue([
+      { id: 1, concertId: 10, eventType: 'ARTIST_CONCERT_OPEN' },
+      { id: 2, concertId: 11, eventType: 'ARTIST_CONCERT_OPEN' },
+    ]);
+
+    await expect(scheduler.processQueue()).resolves.toBe(2);
+  });
+
+  it('종료로 중단하면 실제로 처리한 행 수만 반환하고 남은 행은 건드리지 않는다', async () => {
+    mockPrisma.concertNotificationQueue.findMany.mockResolvedValue([
+      { id: 1, concertId: 10, eventType: 'ARTIST_CONCERT_OPEN' },
+      { id: 2, concertId: 11, eventType: 'ARTIST_CONCERT_OPEN' },
+      { id: 3, concertId: 12, eventType: 'ARTIST_CONCERT_OPEN' },
+    ]);
+
+    // 첫 행 발송 중에 종료 신호가 들어온 상황
+    (
+      notificationService.sendArtistConcertOpenNotification as jest.Mock
+    ).mockImplementationOnce(async () => {
+      void scheduler.onModuleDestroy();
+      return { sent: 1, failed: 0 };
+    });
+
+    await expect(scheduler.processQueue()).resolves.toBe(1);
+    expect(mockPrisma.concertNotificationQueue.update).toHaveBeenCalledTimes(1);
+    expect(mockPrisma.concertNotificationQueue.update).toHaveBeenCalledWith({
+      where: { id: 1 },
+      data: { processed: true },
+    });
+  });
+
+  it('종료 중에는 새 틱을 실행하지 않는다', async () => {
+    await scheduler.onModuleDestroy();
+
+    await expect(scheduler.processQueue()).resolves.toBe(0);
+    expect(mockPrisma.concertNotificationQueue.findMany).not.toHaveBeenCalled();
+  });
 });

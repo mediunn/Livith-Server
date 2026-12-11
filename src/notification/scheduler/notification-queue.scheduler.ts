@@ -20,10 +20,9 @@ export class NotificationQueueScheduler implements OnModuleDestroy {
   // 이전 틱 미완료 시 동시 실행 방지(같은 배치 중복 처리 차단)
   private isRunning = false;
 
-  // 종료 신호 수신 후 새 틱/다음 행 처리를 막기 위한 플래그
   private shuttingDown = false;
 
-  // 종료 시 진행 중 배치를 기다리는 최대 시간 (systemd TimeoutStopSec 기본 90초보다 짧게)
+  // systemd TimeoutStopSec(기본 90초)보다 짧게
   private static readonly SHUTDOWN_WAIT_MS = 30_000;
 
   constructor(
@@ -58,6 +57,7 @@ export class NotificationQueueScheduler implements OnModuleDestroy {
       );
       let handled = 0;
       let discarded = 0;
+      let completed = 0;
 
       for (const row of rows) {
         // 종료 중이면 남은 행은 processed=false로 두고 다음 기동 때 처리
@@ -67,6 +67,7 @@ export class NotificationQueueScheduler implements OnModuleDestroy {
         if (row.createdAt && new Date(row.createdAt) < staleBefore) {
           await this.markProcessed(row.id);
           discarded++;
+          completed++;
           continue;
         }
 
@@ -82,12 +83,13 @@ export class NotificationQueueScheduler implements OnModuleDestroy {
         // 성공/실패/미인식 무관하게 처리 완료 표시 → head-of-line 블로킹 방지
         // (at-most-once: 이 알림 타입은 유실 허용, 중복 freeze보다 안전)
         await this.markProcessed(row.id);
+        completed++;
       }
 
       this.logger.log(
-        `NotificationQueue: handled=${handled} discarded(stale)=${discarded} total=${rows.length}`,
+        `NotificationQueue: handled=${handled} discarded(stale)=${discarded} completed=${completed} total=${rows.length}`,
       );
-      return rows.length;
+      return completed;
     } finally {
       this.isRunning = false;
     }
