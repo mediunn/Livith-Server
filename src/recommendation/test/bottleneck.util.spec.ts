@@ -286,4 +286,75 @@ describe('Bottleneck', () => {
       await jest.runAllTimersAsync();
     });
   });
+
+  describe('retry + minTime', () => {
+    afterEach(() => {
+      jest.restoreAllMocks();
+    });
+
+    it('jitter로 대기가 짧아져도 재시도는 minTime 간격 뒤에 시작한다', async () => {
+      // LastFM과 같은 설정: minTime 200ms, retryDelay 500ms, full jitter
+      jest.spyOn(Math, 'random').mockReturnValue(0.1); // 1차 대기 = 50ms
+      const startTimes: number[] = [];
+      const fn = jest
+        .fn()
+        .mockImplementationOnce(async () => {
+          startTimes.push(Date.now());
+          throw new Error('rate limit');
+        })
+        .mockImplementationOnce(async () => {
+          startTimes.push(Date.now());
+          return 'ok';
+        });
+
+      const bottleneck = new Bottleneck({
+        maxConcurrent: 3,
+        minTime: 200,
+        maxRetries: 2,
+        retryDelay: 500,
+      });
+
+      const promise = bottleneck.schedule(fn);
+      await jest.runAllTimersAsync();
+
+      await expect(promise).resolves.toBe('ok');
+      expect(startTimes[1] - startTimes[0]).toBeGreaterThanOrEqual(200);
+    });
+
+    it('동시에 재시도하는 요청들도 서로 minTime 간격을 지킨다', async () => {
+      jest.spyOn(Math, 'random').mockReturnValue(0); // jitter 대기 0ms
+      const startTimes: number[] = [];
+      const makeFn = () =>
+        jest
+          .fn()
+          .mockImplementationOnce(async () => {
+            startTimes.push(Date.now());
+            throw new Error('rate limit');
+          })
+          .mockImplementationOnce(async () => {
+            startTimes.push(Date.now());
+            return 'ok';
+          });
+
+      const bottleneck = new Bottleneck({
+        maxConcurrent: 3,
+        minTime: 100,
+        maxRetries: 1,
+        retryDelay: 100,
+      });
+
+      const all = Promise.all([
+        bottleneck.schedule(makeFn()),
+        bottleneck.schedule(makeFn()),
+        bottleneck.schedule(makeFn()),
+      ]);
+      await jest.runAllTimersAsync();
+      await all;
+
+      const sorted = [...startTimes].sort((a, b) => a - b);
+      for (let i = 1; i < sorted.length; i++) {
+        expect(sorted[i] - sorted[i - 1]).toBeGreaterThanOrEqual(100);
+      }
+    });
+  });
 });

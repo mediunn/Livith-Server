@@ -95,13 +95,27 @@ export class Bottleneck {
       const delay = this.computeDelay(attempt);
       this.options.onRetry?.(attempt);
       await new Promise((r) => setTimeout(r, delay));
+      await this.waitForStartSlot();
       return this.runWithRetry(fn, attempt + 1);
     }
   }
 
   /**
-   * 지수 백오프 + Jitter
-   * 실패한 요청들이 같은 시각에 재시도해 상대 서버를 다시 몰아치는 것(Thundering Herd)을 막는다.
+   * 재시도도 drain()과 같은 lastStartTime을 공유해 minTime 간격을 지킨다.
+   * 슬롯을 먼저 예약한 뒤 기다려서 동시 재시도끼리도 간격이 유지된다.
+   */
+  private async waitForStartSlot(): Promise<void> {
+    const now = Date.now();
+    const startAt = Math.max(now, this.lastStartTime + this.options.minTime);
+    this.lastStartTime = startAt;
+    const wait = startAt - now;
+    if (wait > 0) {
+      await new Promise((r) => setTimeout(r, wait));
+    }
+  }
+
+  /**
+   * 지수 백오프 + Jitter: 동시에 실패한 요청들이 같은 시각에 재시도하는 것(Thundering Herd)을 막는다.
    */
   private computeDelay(attempt: number): number {
     const base = this.options.retryDelay * Math.pow(2, attempt);
