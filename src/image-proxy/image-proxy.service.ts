@@ -2,6 +2,12 @@ import { HttpService } from '@nestjs/axios';
 import { Injectable, Logger } from '@nestjs/common';
 import { Response } from 'express';
 import { firstValueFrom } from 'rxjs';
+import { ErrorCode } from 'src/common/enums/error-code.enum';
+import {
+  BadGatewayException,
+  BusinessException,
+  ForbiddenException,
+} from 'src/common/exceptions/business.exception';
 import { InFlightCoalescing } from 'src/recommendation/utils/in-flight-coalescing.util';
 import { SwrCache } from 'src/recommendation/utils/swr-cache.util';
 
@@ -10,10 +16,15 @@ interface CachedImage {
   contentType: string;
 }
 
-/** 업스트림 응답을 그대로 클라이언트 상태 코드로 돌려줄 때 사용 */
 class UpstreamStatusError extends Error {
   constructor(readonly status: number) {
     super(`upstream status ${status}`);
+  }
+}
+
+class UpstreamTimeoutError extends Error {
+  constructor() {
+    super('upstream timeout');
   }
 }
 
@@ -25,19 +36,16 @@ export class ImageProxyService {
     'instagram.com',
     'cdninstagram.com',
   ];
+  /** 리다이렉트를 포함한 전체 요청 제한 시간 */
   private static readonly TIMEOUT_MS = 8_000;
-  /** 리다이렉트는 직접 따라가면서 매 hop마다 allowlist 재검사 (SSRF 방지) */
   private static readonly MAX_REDIRECTS = 3;
-  /** 이미지 1장 최대 크기 */
   private static readonly MAX_BYTES = 5 * 1024 * 1024;
-  /** 메모리 캐시: 최대 100장(평균 수백 KB 기준 수십 MB), 1시간 보관 */
   private static readonly CACHE_MAX_SIZE = 100;
   private static readonly CACHE_TTL_MS = 60 * 60 * 1000;
 
   private readonly cache = new SwrCache<CachedImage>({
     maxSize: ImageProxyService.CACHE_MAX_SIZE,
   });
-  /** 같은 이미지에 동시 요청이 몰리면 업스트림 호출은 1번만 */
   private readonly inFlight = new InFlightCoalescing();
 
   constructor(private readonly http: HttpService) {}
@@ -65,11 +73,18 @@ export class ImageProxyService {
       const image = await this.getImage(target.toString());
       this.writeImage(res, image);
     } catch (err: any) {
+      // GlobalExceptionFilter에서 처리
+      if (err instanceof BusinessException) throw err;
+
       if (err instanceof UpstreamStatusError) {
         res.sendStatus(err.status);
         return;
       }
-      if (err?.code === 'ECONNABORTED' || err?.code === 'ETIMEDOUT') {
+      if (
+        err instanceof UpstreamTimeoutError ||
+        err?.code === 'ECONNABORTED' ||
+        err?.code === 'ETIMEDOUT'
+      ) {
         res.sendStatus(504);
         return;
       }
@@ -95,13 +110,34 @@ export class ImageProxyService {
   }
 
   private async fetchFollowingRedirects(url: string): Promise<CachedImage> {
+    const controller = new AbortController();
+    const timer = setTimeout(
+      () => controller.abort(),
+      ImageProxyService.TIMEOUT_MS,
+    );
+
+    try {
+      return await this.followRedirects(url, controller.signal);
+    } catch (err) {
+      if (controller.signal.aborted) throw new UpstreamTimeoutError();
+      throw err;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  /** 리다이렉트를 직접 따라가며 hop마다 허용 호스트를 다시 검사 (SSRF 방지) */
+  private async followRedirects(
+    url: string,
+    signal: AbortSignal,
+  ): Promise<CachedImage> {
     let current = url;
 
     for (let hop = 0; hop <= ImageProxyService.MAX_REDIRECTS; hop++) {
       const response = await firstValueFrom(
         this.http.get<ArrayBuffer>(current, {
           responseType: 'arraybuffer',
-          timeout: ImageProxyService.TIMEOUT_MS,
+          signal,
           maxRedirects: 0,
           maxContentLength: ImageProxyService.MAX_BYTES,
           validateStatus: () => true,
@@ -116,10 +152,16 @@ export class ImageProxyService {
 
       if (response.status >= 300 && response.status < 400) {
         const location = response.headers['location'];
-        if (!location) throw new UpstreamStatusError(502);
+        if (!location) {
+          throw new BadGatewayException(ErrorCode.IMAGE_PROXY_BAD_UPSTREAM);
+        }
 
         const next = new URL(String(location), current);
-        if (!this.isAllowedUrl(next)) throw new UpstreamStatusError(403);
+        if (!this.isAllowedUrl(next)) {
+          throw new ForbiddenException(
+            ErrorCode.IMAGE_PROXY_FORBIDDEN_REDIRECT,
+          );
+        }
 
         current = next.toString();
         continue;
@@ -132,15 +174,14 @@ export class ImageProxyService {
       const contentType = String(
         response.headers['content-type'] ?? 'image/jpeg',
       );
-      // 이미지 프록시이므로 이미지가 아닌 응답(HTML 로그인 페이지 등)은 전달하지 않음
       if (!contentType.toLowerCase().startsWith('image/')) {
-        throw new UpstreamStatusError(502);
+        throw new BadGatewayException(ErrorCode.IMAGE_PROXY_BAD_UPSTREAM);
       }
 
       return { body: Buffer.from(response.data), contentType };
     }
 
-    throw new UpstreamStatusError(502);
+    throw new BadGatewayException(ErrorCode.IMAGE_PROXY_BAD_UPSTREAM);
   }
 
   private isAllowedUrl(url: URL): boolean {

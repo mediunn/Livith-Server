@@ -1,5 +1,8 @@
 import { HttpService } from '@nestjs/axios';
-import { of, throwError } from 'rxjs';
+import { HttpStatus } from '@nestjs/common';
+import { Observable, of, throwError } from 'rxjs';
+import { ErrorCode } from 'src/common/enums/error-code.enum';
+import { BusinessException } from 'src/common/exceptions/business.exception';
 import { ImageProxyService } from './image-proxy.service';
 
 function upstream(
@@ -8,6 +11,22 @@ function upstream(
   body: Buffer = Buffer.alloc(0),
 ) {
   return of({ status, headers, data: body } as any);
+}
+
+async function expectBusinessError(
+  promise: Promise<unknown>,
+  status: HttpStatus,
+  errorCode: ErrorCode,
+) {
+  const err = await promise.then(
+    () => {
+      throw new Error('예외가 발생하지 않음');
+    },
+    (e) => e,
+  );
+  expect(err).toBeInstanceOf(BusinessException);
+  expect(err.getStatus()).toBe(status);
+  expect(err.errorCode).toBe(errorCode);
 }
 
 function makeRes() {
@@ -116,31 +135,93 @@ describe('ImageProxyService', () => {
     expect(res.end).toHaveBeenCalled();
   });
 
-  it('허용되지 않은 호스트로 리다이렉트되면 403 (SSRF 방지)', async () => {
+  it('허용되지 않은 호스트로 리다이렉트되면 403 BusinessException (SSRF 방지)', async () => {
     http.get.mockReturnValueOnce(
       upstream(302, { location: 'http://169.254.169.254/latest/meta-data' }),
     );
 
-    await svc.proxyToResponse(IMG_URL, res);
-
+    await expectBusinessError(
+      svc.proxyToResponse(IMG_URL, res),
+      HttpStatus.FORBIDDEN,
+      ErrorCode.IMAGE_PROXY_FORBIDDEN_REDIRECT,
+    );
     expect(http.get).toHaveBeenCalledTimes(1);
-    expect(res.sendStatus).toHaveBeenCalledWith(403);
+    expect(res.sendStatus).not.toHaveBeenCalled();
   });
 
-  it('리다이렉트가 너무 많으면 502', async () => {
+  it('Location 헤더 없는 리다이렉트면 502 BusinessException', async () => {
+    http.get.mockReturnValueOnce(upstream(302));
+
+    await expectBusinessError(
+      svc.proxyToResponse(IMG_URL, res),
+      HttpStatus.BAD_GATEWAY,
+      ErrorCode.IMAGE_PROXY_BAD_UPSTREAM,
+    );
+  });
+
+  it('리다이렉트가 너무 많으면 502 BusinessException', async () => {
     http.get.mockReturnValue(
       upstream(302, { location: 'https://a.cdninstagram.com/loop.jpg' }),
     );
 
-    await svc.proxyToResponse(IMG_URL, res);
-
-    expect(res.sendStatus).toHaveBeenCalledWith(502);
+    await expectBusinessError(
+      svc.proxyToResponse(IMG_URL, res),
+      HttpStatus.BAD_GATEWAY,
+      ErrorCode.IMAGE_PROXY_BAD_UPSTREAM,
+    );
+    expect(http.get).toHaveBeenCalledTimes(4);
   });
 
-  it('이미지가 아닌 응답이면 502', async () => {
+  it('이미지가 아닌 응답이면 502 BusinessException', async () => {
     http.get.mockReturnValue(upstream(200, { 'content-type': 'text/html' }));
+
+    await expectBusinessError(
+      svc.proxyToResponse(IMG_URL, res),
+      HttpStatus.BAD_GATEWAY,
+      ErrorCode.IMAGE_PROXY_BAD_UPSTREAM,
+    );
+  });
+
+  it('리다이렉트 전체가 하나의 취소 신호를 공유한다', async () => {
+    const next = 'https://other.cdninstagram.com/real.jpg';
+    http.get
+      .mockReturnValueOnce(upstream(302, { location: next }))
+      .mockReturnValueOnce(upstream(200, { 'content-type': 'image/jpeg' }));
+
     await svc.proxyToResponse(IMG_URL, res);
-    expect(res.sendStatus).toHaveBeenCalledWith(502);
+
+    const firstSignal = http.get.mock.calls[0][1].signal;
+    expect(firstSignal).toBeInstanceOf(AbortSignal);
+    expect(http.get.mock.calls[1][1].signal).toBe(firstSignal);
+    expect(http.get.mock.calls[0][1].timeout).toBeUndefined();
+  });
+
+  it('리다이렉트를 포함해 전체 8초를 넘기면 504', async () => {
+    jest.useFakeTimers();
+    try {
+      // 응답하지 않다가 취소 신호가 오면 실패하는 업스트림
+      const hang = (_url: string, config: { signal: AbortSignal }) =>
+        new Observable((sub) => {
+          config.signal.addEventListener('abort', () =>
+            sub.error(
+              Object.assign(new Error('canceled'), { code: 'ERR_CANCELED' }),
+            ),
+          );
+        });
+      http.get
+        .mockReturnValueOnce(
+          upstream(302, { location: 'https://b.cdninstagram.com/x.jpg' }),
+        )
+        .mockImplementationOnce(hang);
+
+      const done = svc.proxyToResponse(IMG_URL, res);
+      await jest.advanceTimersByTimeAsync(8_000);
+      await done;
+
+      expect(res.sendStatus).toHaveBeenCalledWith(504);
+    } finally {
+      jest.useRealTimers();
+    }
   });
 
   it('타임아웃이면 504', async () => {
