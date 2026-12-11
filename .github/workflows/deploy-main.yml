@@ -128,20 +128,38 @@ jobs:
 
       # 필요한 것만 명시적으로 전송한다 (allow-list).
       # --exclude 로 지정된 경로는 --delete 대상에서도 제외되어 서버의 .env 가 보존된다.
+      # last-review.json: 앱스토어 리뷰 폴러 캐시. 지워지면 최근 리뷰를 디스코드로 전부 재전송한다.
       - name: Deploy files
         run: |
           ssh ${{ env.TARGET }} "sudo mkdir -p ${{ env.APP_DIR }} && sudo chown ubuntu:ubuntu ${{ env.APP_DIR }}"
           rsync -az --delete \
             --exclude='.env' \
             --exclude='.deploy.env' \
+            --exclude='firebase-adminsdk.json' \
+            --exclude='last-review.json' \
             dist node_modules package.json package-lock.json prisma \
             ${{ env.TARGET }}:${{ env.APP_DIR }}/
 
+      # Firebase 서비스 계정 키는 시크릿에서 파일로 쓴다 (서버에 수동으로 둔 파일에 의존하지 않음).
+      # JSON을 env 값으로 넣으면 systemd EnvironmentFile 파싱에서 private_key 의 \n 이 깨질 수 있어 파일 경로로 전달한다.
+      - name: Write Firebase credentials
+        env:
+          FIREBASE_SERVICE_ACCOUNT_JSON: ${{ secrets.FIREBASE_SERVICE_ACCOUNT_JSON }}
+        run: |
+          if [ -z "$FIREBASE_SERVICE_ACCOUNT_JSON" ]; then
+            echo "::error::FIREBASE_SERVICE_ACCOUNT_JSON secret is not set"
+            exit 1
+          fi
+          printf '%s' "$FIREBASE_SERVICE_ACCOUNT_JSON" \
+            | ssh ${{ env.TARGET }} "umask 077 && cat > ${{ env.APP_DIR }}/firebase-adminsdk.json"
+
+      # systemd 는 EnvironmentFile 을 순서대로 읽어 뒤 파일(.deploy.env)이 .env 의 같은 키를 덮어쓴다.
       - name: Write deployment environment file
         run: |
           ssh ${{ env.TARGET }} "cat > ${{ env.APP_DIR }}/.deploy.env" <<'EOF'
           SENTRY_RELEASE=${{ env.SENTRY_RELEASE }}
           SENTRY_ENVIRONMENT=${{ env.SENTRY_ENVIRONMENT }}
+          FIREBASE_SERVICE_ACCOUNT_PATH=${{ env.APP_DIR }}/firebase-adminsdk.json
           EOF
 
       # push: prisma/** 변경분이 있을 때만 감지. workflow_dispatch는 커밋 범위가 없어
