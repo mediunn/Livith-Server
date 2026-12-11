@@ -1,6 +1,7 @@
+import { HttpService } from '@nestjs/axios';
 import { Injectable, Logger } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
-import axios from 'axios';
+import { firstValueFrom } from 'rxjs';
 
 export type ConcertRequestDiscordPayload = {
   id: number;
@@ -16,7 +17,10 @@ export type ConcertRequestDiscordPayload = {
 export class ConcertRequestDiscordService {
   private readonly logger = new Logger(ConcertRequestDiscordService.name);
 
-  constructor(private readonly configService: ConfigService) {}
+  constructor(
+    private readonly configService: ConfigService,
+    private readonly http: HttpService,
+  ) {}
 
   async notifyConcertRequest(
     payload: ConcertRequestDiscordPayload,
@@ -84,22 +88,24 @@ export class ConcertRequestDiscordService {
     }
 
     try {
-      await axios.post(
-        webhookUrl,
-        {
-          thread_name: threadName,
-          embeds: [
-            {
-              title: '콘서트 정보 요청',
-              color: 0x5865f2,
-              fields,
-              timestamp: new Date().toISOString(),
-            },
-          ],
-        },
-        {
-          timeout: 5000,
-        },
+      await firstValueFrom(
+        this.http.post(
+          webhookUrl,
+          {
+            thread_name: threadName,
+            embeds: [
+              {
+                title: '콘서트 정보 요청',
+                color: 0x5865f2,
+                fields,
+                timestamp: new Date().toISOString(),
+              },
+            ],
+          },
+          {
+            timeout: 5000,
+          },
+        ),
       );
     } catch (error) {
       this.logger.error(

@@ -3,6 +3,7 @@ import { webcrypto } from 'crypto';
 if (!(global as any).crypto) {
   (global as any).crypto = webcrypto;
 }
+import './instrument';
 import './tracing';
 import { NestFactory } from '@nestjs/core';
 import { BadRequestException, ValidationPipe } from '@nestjs/common';
@@ -22,6 +23,9 @@ async function bootstrap() {
 
   // Winston을 NestJS 기본 로거로 교체
   app.useLogger(app.get(WINSTON_MODULE_NEST_PROVIDER));
+
+  app.enableShutdownHooks();
+
   app.useGlobalPipes(
     new ValidationPipe({
       whitelist: true,
@@ -95,7 +99,14 @@ async function bootstrap() {
     credentials: true, // 자격 정보 허용
   });
 
-  await app.listen(process.env.PORT || 4000);
+  const server = await app.listen(process.env.PORT || 4000);
+
+  // 앞단 프록시(ALB 기본 60초)의 idle 타임아웃보다 길어야 닫힌 연결 재사용으로 인한 502가 안 생김
+  const keepAliveTimeoutMs = Number(
+    process.env.HTTP_KEEP_ALIVE_TIMEOUT_MS ?? 65_000,
+  );
+  server.keepAliveTimeout = keepAliveTimeoutMs;
+  server.headersTimeout = keepAliveTimeoutMs + 1_000;
 
   //직접 호출
   // const openApiService = app.get(OpenApiService);

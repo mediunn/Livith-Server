@@ -208,4 +208,54 @@ describe('Notification send integration (FCM mock)', () => {
       where: { token: { in: ['invalid-token'] } },
     });
   });
+
+  describe('onBeforeSend (발송 경계)', () => {
+    const params = {
+      type: NotificationType.PRE_TICKETING_10MIN,
+      title: 't',
+      content: 'c',
+      userIds: [1],
+      skipUserFilter: true,
+    };
+
+    it('FCM 호출 직전에 호출된다', async () => {
+      mockPrisma.fcmToken.findMany.mockResolvedValue([
+        { token: 'tok', userId: 1 },
+      ]);
+      mockHistoryService.createNotificationHistories.mockResolvedValue(
+        undefined,
+      );
+      const order: string[] = [];
+      mockSendEachForMulticast.mockImplementationOnce(async () => {
+        order.push('fcm');
+        return { successCount: 1, responses: [{ success: true }] };
+      });
+
+      await service.sendPushNotification({
+        ...params,
+        onBeforeSend: () => order.push('before'),
+      });
+
+      expect(order).toEqual(['before', 'fcm']);
+    });
+
+    it('토큰 조회에서 실패하면 호출되지 않는다', async () => {
+      mockPrisma.fcmToken.findMany.mockRejectedValueOnce(new Error('DB 장애'));
+      const onBeforeSend = jest.fn();
+
+      await expect(
+        service.sendPushNotification({ ...params, onBeforeSend }),
+      ).rejects.toThrow('DB 장애');
+      expect(onBeforeSend).not.toHaveBeenCalled();
+    });
+
+    it('보낼 토큰이 없으면 호출되지 않는다', async () => {
+      mockPrisma.fcmToken.findMany.mockResolvedValue([]);
+      const onBeforeSend = jest.fn();
+
+      await service.sendPushNotification({ ...params, onBeforeSend });
+
+      expect(onBeforeSend).not.toHaveBeenCalled();
+    });
+  });
 });

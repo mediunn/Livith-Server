@@ -40,3 +40,9 @@ export class UnauthorizedException extends BusinessException {
     super(errorCode, HttpStatus.UNAUTHORIZED);
   }
 }
+
+export class BadGatewayException extends BusinessException {
+  constructor(errorCode: ErrorCode) {
+    super(errorCode, HttpStatus.BAD_GATEWAY);
+  }
+}

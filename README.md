@@ -30,6 +30,7 @@
 ![Loki](https://img.shields.io/badge/Loki-F5A623?style=flat&logo=grafana&logoColor=white)
 ![Tempo](https://img.shields.io/badge/Tempo-6C63FF?style=flat&logo=grafana&logoColor=white)
 ![OpenTelemetry](https://img.shields.io/badge/OpenTelemetry-000000?style=flat&logo=opentelemetry&logoColor=white)
+![Sentry](https://img.shields.io/badge/Sentry-362D59?style=flat&logo=sentry&logoColor=white)
 
 
 
@@ -43,13 +44,46 @@
    ```
    npm install
    ```
-3. `.env` 파일 생성 및 환경 변수 설정
-4. 개발 서버 실행
+3. `.env` 파일 생성 및 환경 변수 설정 (아래 [환경 변수](#-환경-변수) 참고)
+4. Prisma 클라이언트 생성 및 로컬 DB 마이그레이션
+   ```
+   npx prisma generate
+   npx prisma migrate dev
+   ```
+5. 개발 서버 실행
    ```
    npm run start:dev
    ```
+   - 포트: `PORT` (기본 4000)
+   - Swagger: `http://localhost:{PORT}/api-docs`
+   - 헬스체크: `GET /health`
+
+### 🔑 환경 변수
+
+| 분류 | 키 |
+|------|----|
+| 서버 | `PORT`, `NODE_ENV`, `SERVER_URL`, `FRONTEND_URLS`, `SESSION_SECRET`, `HTTP_KEEP_ALIVE_TIMEOUT_MS`, `LOGIN_PREFIX` |
+| DB / 검색 | `DATABASE_URL`, `MEILISEARCH_HOST`, `MEILISEARCH_API_KEY` |
+| 인증 (JWT) | `JWT_ACCESS_SECRET`, `JWT_ACCESS_EXPIRES`, `JWT_REFRESH_SECRET`, `JWT_REFRESH_EXPIRES` |
+| 인증 (OAuth) | `KAKAO_CLIENT_ID`, `KAKAO_CLIENT_SECRET`, `APPLE_CLIENT_ID`, `APPLE_TEAM_ID`, `APPLE_KEY_ID`, `APPLE_PRIVATE_KEY`, `APPLE_APP_ID` |
+| 푸시 알림 | `FIREBASE_SERVICE_ACCOUNT_KEY` 또는 `FIREBASE_SERVICE_ACCOUNT_PATH` |
+| 외부 음악 API | `LASTFM_API_KEY`, `SPOTIFY_CLIENT_ID`, `SPOTIFY_CLIENT_SECRET`, `YOUTUBE_API_KEY` |
+| Discord 웹훅 | `DISCORD_SIGNUP_WEBHOOK_URL`, `DISCORD_APP_STORE_REVIEW_WEBHOOK_URL` |
+| 모니터링 | `SENTRY_DSN`, `SENTRY_ENVIRONMENT`, `SENTRY_RELEASE`, `SENTRY_TRACES_SAMPLE_RATE`, `TEMPO_ENDPOINT`, `TEMPO_TOKEN` |
+
+## **📚 Docs**
+
+- 부하 테스트(k6): [k6/README.md](k6/README.md)
+- 외부 API 모니터링(Grafana): [monitoring/README.md](monitoring/README.md)
+- API 문서: 서버 실행 후 `/api-docs` (Swagger)
 
 ## **💻 Coding Convention**
+
+### 🧱 Code Rules
+- 기능 모듈은 `Controller → Service → PrismaService` 구조를 따릅니다.
+- 외부 HTTP 호출은 Nest `HttpService` + `firstValueFrom`으로만 합니다. bare `axios` / `fetch`는 린트 규칙으로 금지돼 있습니다 (외부 API 메트릭 수집 지점 단일화).
+- 도메인 예외는 `BusinessException` + `ErrorCode`로 던집니다.
+- 운영 DB는 `npx prisma migrate deploy`로만 변경합니다. raw SQL로 직접 수정하지 않습니다.
 
 ### 🔀 Git Flow
 1. Issue 생성
@@ -113,22 +147,36 @@
 
 | 브랜치 | 설명 | 서버 | API 버전 | 포트 |
 |--------|------|------|----------|------|
-| `main` | 운영 서버 배포 | prod EC2 | v5 | 4000 |
-| `develop` | 개발 서버 배포 | dev EC2 | v5 | 4000 |
-| `legacy` | 구버전 운영 유지 | prod EC2 | v4 | 3000 |
+| `main` | 운영 서버 배포 | prod EC2 (`/opt/app`, `app.service`) | v7 | 4000 |
+| `develop` | 개발 서버 배포 | dev EC2 (`/opt/app`, `app.service`) | v7 | 3000 |
+| `legacy` | 구버전 운영 유지 | prod EC2 (`/opt/app-legacy`, `app-legacy.service`) | v6 | 3000 |
 
-### Nginx 라우팅
+> API 버전은 `src/common/constants/api-prefix.ts`의 `API_PREFIX`로 관리합니다.
+
+### Nginx 라우팅 (prod)
 
 ```
-/api/v4/  →  port 3000 (legacy)
-/api/v5/  →  port 4000 (main)
+/api/v6/  →  port 3000 (legacy)
+/api/v7/  →  port 4000 (main)
 /auth/    →  port 4000 (main)
 ```
+
+> legacy 서버의 OAuth 콜백 경로는 `LOGIN_PREFIX` 환경 변수로 구분합니다.
+
+### 배포 파이프라인
+
+GitHub Actions(`.github/workflows/deploy-main.yml`)가 브랜치 push 시 실행됩니다.
+
+1. 빌드 후 Sentry release 생성 및 source map 업로드
+2. rsync로 대상 EC2에 업로드
+3. `prisma/**` 변경이 있을 때만 `prisma migrate deploy` 실행
+4. systemd 서비스 재시작
+5. `GET /health`로 배포 후 헬스체크 (실패 시 워크플로우 실패)
 
 ### 버전 전환 패턴
 
 ```
-v6 완성 시: main → legacy 머지, develop → main 머지
+새 버전(vN+1) 완성 시: main → legacy 머지, develop → main 머지
 ```
 
 

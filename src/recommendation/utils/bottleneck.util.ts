@@ -1,3 +1,10 @@
+import {
+  computeBackoffDelay,
+  JitterStrategy,
+} from 'src/common/utils/backoff.util';
+
+export type { JitterStrategy };
+
 export interface BottleneckOptions {
   /** 최대 동시 실행 수(Token Bucket)*/
   maxConcurrent: number;
@@ -7,6 +14,8 @@ export interface BottleneckOptions {
   maxRetries: number;
   /** 재시도 기본 대기 ms(지수 백오프: delay * 2^attempt) */
   retryDelay: number;
+  /** 재시도 대기 시간 jitter 방식 (기본값: 'full') */
+  jitter?: JitterStrategy;
   /** 재시도 가능한 에러인지 판단. 미제공 시 모든 에러 재시도 */
   isRetryable?: (err: unknown) => boolean;
   /** 재시도 직전 호출되는 콜백 (관측용) */
@@ -21,7 +30,7 @@ interface QueueItem {
 
 /**
  * Bottlenect: Token Bucket(동시 실행 제한) + Leaky Bucket(요청 간격 제한)
- * + Selective Retry(지수 백오프)
+ * + Selective Retry(지수 백오프 + Jitter)
  */
 export class Bottleneck {
   private readonly queue: QueueItem[] = [];
@@ -82,11 +91,34 @@ export class Bottleneck {
         ? this.options.isRetryable(err)
         : true;
       if (!retryable || attempt >= this.options.maxRetries) throw err;
-      const delay = this.options.retryDelay * Math.pow(2, attempt);
+      const delay = this.computeDelay(attempt);
       this.options.onRetry?.(attempt);
       await new Promise((r) => setTimeout(r, delay));
+      await this.waitForStartSlot();
       return this.runWithRetry(fn, attempt + 1);
     }
+  }
+
+  /**
+   * 재시도도 drain()과 같은 lastStartTime을 공유해 minTime 간격을 지킨다.
+   * 슬롯을 먼저 예약한 뒤 기다려서 동시 재시도끼리도 간격이 유지된다.
+   */
+  private async waitForStartSlot(): Promise<void> {
+    const now = Date.now();
+    const startAt = Math.max(now, this.lastStartTime + this.options.minTime);
+    this.lastStartTime = startAt;
+    const wait = startAt - now;
+    if (wait > 0) {
+      await new Promise((r) => setTimeout(r, wait));
+    }
+  }
+
+  private computeDelay(attempt: number): number {
+    return computeBackoffDelay(
+      attempt,
+      this.options.retryDelay,
+      this.options.jitter,
+    );
   }
 
   /** 대기 중인 요청 수 (디버그용) */

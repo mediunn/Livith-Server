@@ -220,6 +220,22 @@ const searchMetricProviders: Provider[] = [
   }),
 ];
 
+const notificationQueueMetricProviders: Provider[] = [
+  makeCounterProvider({
+    name: 'notification_queue_outcome_total',
+    help: '알림 큐 행 처리 결과',
+    labelNames: ['result', 'event_type'], // sent | unhandled | retry | dead | partial | stale
+  }),
+  makeGaugeProvider({
+    name: 'notification_queue_pending',
+    help: '처리 대기 중인 알림 큐 행 수 (재시도 대기 포함)',
+  }),
+  makeGaugeProvider({
+    name: 'notification_queue_oldest_pending_seconds',
+    help: '가장 오래 대기 중인 알림 큐 행의 대기 시간 (초)',
+  }),
+];
+
 const allMetricProviders: Provider[] = [
   ...httpMetricProviders,
   ...dbMetricProviders,
@@ -230,6 +246,7 @@ const allMetricProviders: Provider[] = [
   ...authMetricProviders,
   ...processMetricProviders,
   ...searchMetricProviders,
+  ...notificationQueueMetricProviders,
 ];
 
 @Module({

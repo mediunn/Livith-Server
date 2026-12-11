@@ -42,6 +42,8 @@ export class LastfmApiService implements MusicApiService {
       minTime: 200, // 200ms 간격 -> 최대 5 req/s
       maxRetries: 2,
       retryDelay: 500, // 500ms -> 1000ms 지수 백오프
+      // rate limit 재시도라 최소 대기를 보장하는 equal jitter
+      jitter: 'equal',
       isRetryable: (err) =>
         err instanceof Error && err.message.startsWith('Last.fm rate limit'),
       onRetry: () => this.retryCounter.inc(),

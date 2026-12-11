@@ -4,4 +4,5 @@ export const HTTP_STATUS_MESSAGES: Record<number, string> = {
   403: 'Forbidden',
   404: 'Not Found',
   500: 'Internal Server Error',
+  502: 'Bad Gateway',
 };
